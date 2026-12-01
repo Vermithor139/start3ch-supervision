@@ -16,7 +16,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from pathlib import Path
 import uvicorn
 
-APP_VERSION = "6.1.1"
+APP_VERSION = "6.2.1"
 
 app = FastAPI(title="Verum Invest Tactical Mainframe", version=APP_VERSION)
 BASE_DIR = Path(__file__).resolve().parent
@@ -44,7 +44,18 @@ app.add_middleware(
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
-# ===== JARVIS MEMORY (log + approval queue, persisted in Firebase) =====
+# ===== MEMORY CACHES (protect Firebase free-tier quota) =====
+DB_CACHE = {"ts": 0, "data": None}
+DB_TTL = 120
+CFG_CACHE = {"ts": 0, "data": {}}
+
+def _empty_db():
+    return {
+        "agents": ["ALL", "LUIS", "MARIA", "SANDRO", "JESSICA", "DAVID", "MARC", "NICOLAS", "PATRICIA", "JOE", "ANA", "JUAN", "FIORELLA", "ANDRES", "FERNANDO", "UNASSIGNED", "ADRIANO", "MAURICIO"],
+        "clients": {},
+        "timestamp": 0
+    }
+
 def _node_load(node, default):
     try:
         r = requests.get(FIREBASE_URL + node + ".json", timeout=10)
@@ -77,28 +88,29 @@ def queue_add(item):
     BOT_QUEUE.append(item)
     _node_save("bot_queue", BOT_QUEUE)
 
-def load_db():
+def load_db(force=False):
+    now = time.time()
+    if not force and DB_CACHE["data"] is not None and (now - DB_CACHE["ts"]) < DB_TTL:
+        return DB_CACHE["data"]
     try:
         url = FIREBASE_URL + "verum_data.json"
         response = requests.get(url, timeout=10)
         response.raise_for_status()
         data = response.json()
         if data is None:
-            return {
-                "agents": ["ALL", "LUIS", "MARIA", "SANDRO", "JESSICA", "DAVID", "MARC", "NICOLAS", "PATRICIA", "JOE", "ANA", "JUAN", "FIORELLA", "ANDRES", "FERNANDO", "UNASSIGNED", "ADRIANO", "MAURICIO"],
-                "clients": {},
-                "timestamp": 0
-            }
+            data = _empty_db()
+        DB_CACHE["ts"] = now
+        DB_CACHE["data"] = data
         return data
     except Exception as e:
         print(f"Error loading DB from Firebase: {e}")
-        return {
-            "agents": ["ALL", "LUIS", "MARIA", "SANDRO", "JESSICA", "DAVID", "MARC", "NICOLAS", "PATRICIA", "JOE", "ANA", "JUAN", "FIORELLA", "ANDRES", "FERNANDO", "UNASSIGNED", "ADRIANO", "MAURICIO"],
-            "clients": {},
-            "timestamp": 0
-        }
+        if DB_CACHE["data"] is not None:
+            return DB_CACHE["data"]
+        return _empty_db()
 
 def save_db(db):
+    DB_CACHE["ts"] = time.time()
+    DB_CACHE["data"] = db
     try:
         url = FIREBASE_URL + "verum_data.json"
         response = requests.put(url, json=db, timeout=10)
@@ -107,6 +119,19 @@ def save_db(db):
     except Exception as e:
         print(f"Error saving DB to Firebase: {e}")
         return False
+
+def load_config():
+    now = time.time()
+    if (now - CFG_CACHE["ts"]) < 60:
+        return CFG_CACHE["data"]
+    try:
+        r = requests.get(FIREBASE_URL + "system_config.json", timeout=5)
+        data = r.json() or {}
+    except Exception:
+        data = CFG_CACHE["data"] or {}
+    CFG_CACHE["ts"] = now
+    CFG_CACHE["data"] = data
+    return data
 
 def _strip_tags(s):
     return re.sub('<[^<]+>', '', s or '').strip()
@@ -331,6 +356,20 @@ async def startup_event():
     else:
         print("⚠️ TELEGRAM_BOT_TOKEN not set — JARVIS disabled")
 
+# ===== SYSTEM STATUS GATE (cached) =====
+@app.middleware("http")
+async def system_status_gate(request: Request, call_next):
+    if request.url.path in ["/health", "/api/system/unlock"]:
+        return await call_next(request)
+    config = load_config()
+    if config.get("status") == "PAUSED":
+        reason = config.get("reason", "Pending administrative setup.")
+        return HTMLResponse(
+            content=f"""<!DOCTYPE html><html><head><style>body{{background:#02040a;color:#fbbf24;font-family:monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}}.box{{text-align:center;padding:40px;border:2px solid #fbbf24;border-radius:8px;background:rgba(251,191,36,0.05);max-width:500px;}}</style></head><body><div class="box"><h1>SYSTEM PAUSED</h1><p>Reason: {reason}</p><p style="color:#64748b;font-size:0.8rem;margin-top:20px;">The infrastructure is deployed and secured. Awaiting final deployment parameters to go live.</p></div></body></html>""",
+            status_code=503
+        )
+    return await call_next(request)
+
 # ===== JARVIS API =====
 @app.get("/api/bot/log")
 def bot_log_get():
@@ -350,15 +389,17 @@ async def bot_queue_done(request: Request):
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
-# ===== FIREWALL =====
+# ===== FIREWALL (VPN REQUIRED FOR STAFF) =====
 @app.middleware("http")
 async def strict_ip_firewall(request: Request, call_next):
+    # VPN exit IPs. Staff MUST be on the VPN to reach the CRM, login, or bot console.
     ALLOWED_IPS = ["191.96.215.107", "41.81.195.117", "127.0.0.1", "localhost", "::1"]
     ALLOWED_PREFIXES = ["196.96.", "196.97.", "105.164.", "105.161.", "105.166.", "41.81.", "41.82."]
     path = request.url.path
 
-    # CRM pages + bot console reachable from ANY laptop; the email+key login is the real gate.
-    public_routes = ["/", "/login", "/bot-control", "/client", "/client-login", "/health", "/favicon.ico", "/static", "/docs", "/openapi.json", "/api/db", "/api/db/update", "/api/leads/submit", "/lead-capture", "/api/news"]
+    # ONLY client-facing routes stay public. Staff pages ("/", "/login", "/bot-control")
+    # are NOT listed here, so they fall through to the VPN IP check below.
+    public_routes = ["/client", "/client-login", "/health", "/favicon.ico", "/static", "/docs", "/openapi.json", "/api/db", "/api/db/update", "/api/leads/submit", "/lead-capture", "/api/news"]
     if any(path == route or path.startswith(route + "/") for route in public_routes):
         return await call_next(request)
 
@@ -376,7 +417,7 @@ async def strict_ip_firewall(request: Request, call_next):
 
     if not allowed:
         return HTMLResponse(
-            content="""<!DOCTYPE html><html><head><style>body{background:#02040a;color:#ef4444;font-family:monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}.box{text-align:center;padding:40px;border:2px solid #ef4444;border-radius:8px;background:rgba(239,68,68,0.05);}</style></head><body><div class="box"><h1>403 ACCESS DENIED</h1><p>IP: """ + detected_ip + """</p></div></body></html>""",
+            content="""<!DOCTYPE html><html><head><style>body{background:#02040a;color:#ef4444;font-family:monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}.box{text-align:center;padding:40px;border:2px solid #ef4444;border-radius:8px;background:rgba(239,68,68,0.05);}</style></head><body><div class="box"><h1>403 ACCESS DENIED</h1><p>IP: """ + detected_ip + """</p><p style="color:#64748b;font-size:0.8rem;margin-top:12px;">Connect to the company VPN and reload.</p></div></body></html>""",
             status_code=403
         )
     return await call_next(request)
@@ -468,13 +509,11 @@ async def update_database(request: Request):
                     existing_data['subStatus'] = incoming_data.get('subStatus', existing_data['subStatus'])
                     existing_data['agent'] = incoming_data.get('agent', existing_data['agent'])
                     existing_data['lastActivity'] = incoming_activity
-                    # Carry financial state so manager edits (profits, deposits, approvals) persist.
                     existing_data['balance'] = incoming_data.get('balance', existing_data.get('balance', 0))
                     existing_data['deposit'] = incoming_data.get('deposit', existing_data.get('deposit', 0))
                     existing_data['withdrawn'] = incoming_data.get('withdrawn', existing_data.get('withdrawn', 0))
                     if 'transactions' in incoming_data:
                         existing_data['transactions'] = incoming_data['transactions']
-                    # Merge withdrawals by id so client requests land and approvals stick.
                     inc_wd = incoming_data.get('withdrawals', [])
                     exist_wd = existing_data.get('withdrawals', [])
                     wd_map = {w.get('id'): w for w in exist_wd if w.get('id')}
@@ -534,6 +573,18 @@ async def submit_lead(request: Request):
             return JSONResponse(content={"status": "success", "message": "Lead captured successfully."})
         else:
             return JSONResponse(content={"status": "error", "message": "Failed to save lead."}, status_code=500)
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+@app.post("/api/system/unlock")
+async def unlock_system(request: Request):
+    try:
+        data = await request.json()
+        if data.get("admin_key") == "VERUM-MASTER-2026":
+            requests.patch(FIREBASE_URL + "system_config.json", json={"status": "LIVE"}, timeout=5)
+            CFG_CACHE["ts"] = 0
+            return JSONResponse(content={"status": "success", "message": "System unlocked and LIVE."})
+        return JSONResponse(content={"status": "error", "message": "Invalid key"}, status_code=403)
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
